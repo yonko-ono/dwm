@@ -63,8 +63,8 @@
 enum { CurNormal, CurResize, CurMove, CurLast }; /* cursor */
 enum { SchemeNorm, SchemeSel }; /* color schemes */
 enum { NetSupported, NetWMName, NetWMState, NetWMCheck,
-       NetWMFullscreen, NetWMSticky, NetActiveWindow, NetWMWindowType,
-       NetWMWindowTypeDialog, NetClientList, NetLast }; /* EWMH atoms */
+       NetWMFullscreen, NetActiveWindow, NetWMWindowType,
+       NetWMWindowTypeDialog, NetClientList, NetWMWindowTypeDock, NetWMStrutPartial, NetWMSticky, NetLast };
 enum { WMProtocols, WMDelete, WMState, WMTakeFocus, WMLast }; /* default atoms */
 enum { ClkTagBar, ClkLtSymbol, ClkStatusText, ClkWinTitle,
        ClkClientWin, ClkRootWin, ClkLast }; /* clicks */
@@ -131,6 +131,8 @@ struct Monitor {
 	unsigned int tagset[2];
 	int showbar;
 	int topbar;
+	int extbartop;     /* external bar reserved space, top (px) */
+    int extbarbot;     /* external bar reserved space, bottom (px) */
 	Client *clients;
 	Client *sel;
 	Client *stack;
@@ -227,6 +229,7 @@ static void toggleview(const Arg *arg);
 static void unfocus(Client *c, int setfocus);
 static void unmanage(Client *c, int destroyed);
 static void unmapnotify(XEvent *e);
+static void updateextbar(Monitor *m);
 static void updatebarpos(Monitor *m);
 static void updatebars(void);
 static void updateclientlist(void);
@@ -429,15 +432,23 @@ applysizehints(Client *c, int *x, int *y, int *w, int *h, int interact)
 void
 arrange(Monitor *m)
 {
-	if (m)
-		showhide(m->stack);
-	else for (m = mons; m; m = m->next)
-		showhide(m->stack);
-	if (m) {
-		arrangemon(m);
-		restack(m);
-	} else for (m = mons; m; m = m->next)
-		arrangemon(m);
+    if (m) {
+        updateextbar(m);
+        updatebarpos(m);
+        showhide(m->stack);
+        arrangemon(m);
+        restack(m);
+    } else {
+        for (m = mons; m; m = m->next) {
+            updateextbar(m);
+            updatebarpos(m);
+            showhide(m->stack);
+        }
+        for (m = mons; m; m = m->next) {
+            arrangemon(m);
+            restack(m);
+        }
+    }
 }
 
 void
@@ -1087,6 +1098,21 @@ killclient(const Arg *arg)
 void
 manage(Window w, XWindowAttributes *wa)
 {
+    Atom type;
+    int format;
+    unsigned long n, extra;
+    unsigned char *p = NULL;
+
+    if (XGetWindowProperty(dpy, w, netatom[NetWMWindowType], 0L, 1L,
+            False, XA_ATOM, &type, &format, &n, &extra, &p) == Success && p) {
+        int is_dock = (n > 0) && (*(Atom *)p == netatom[NetWMWindowTypeDock]);
+        XFree(p);
+        if (is_dock) {
+            XSelectInput(dpy, w, PropertyChangeMask | StructureNotifyMask);
+            XMapRaised(dpy, w);
+            return;
+        }
+            }
 	Client *c, *t = NULL;
 	Window trans = None;
 	XWindowChanges wc;
@@ -1280,38 +1306,54 @@ pop(Client *c)
 void
 propertynotify(XEvent *e)
 {
-	Client *c;
-	Window trans;
-	XPropertyEvent *ev = &e->xproperty;
+    Client *c;
+    Window trans;
+    XPropertyEvent *ev = &e->xproperty;
 
-	if ((ev->window == root) && (ev->atom == XA_WM_NAME))
-		updatestatus();
-	else if (ev->state == PropertyDelete)
-		return; /* ignore */
-	else if ((c = wintoclient(ev->window))) {
-		switch(ev->atom) {
-		default: break;
-		case XA_WM_TRANSIENT_FOR:
-			if (!c->isfloating && (XGetTransientForHint(dpy, c->win, &trans)) &&
-				(c->isfloating = (wintoclient(trans)) != NULL))
-				arrange(c->mon);
-			break;
-		case XA_WM_NORMAL_HINTS:
-			c->hintsvalid = 0;
-			break;
-		case XA_WM_HINTS:
-			updatewmhints(c);
-			drawbars();
-			break;
-		}
-		if (ev->atom == XA_WM_NAME || ev->atom == netatom[NetWMName]) {
-			updatetitle(c);
-			if (c == c->mon->sel)
-				drawbar(c->mon);
-		}
-		if (ev->atom == netatom[NetWMWindowType])
-			updatewindowtype(c);
-	}
+    /* 1. Root window name changes → status text update. */
+    if (ev->window == root && ev->atom == XA_WM_NAME) {
+        updatestatus();
+        return;
+    }
+
+    /* 2. External bar properties: strut changes and window-type changes.
+     *    The dock window is not in wintoclient(), so this must run before
+     *    the management check below. */
+    if (ev->atom == netatom[NetWMStrutPartial] ||
+        ev->atom == netatom[NetWMWindowType]) {
+        arrange(NULL);
+        return;
+    }
+
+    /* 3. Property deletions for managed clients are irrelevant. */
+    if (ev->state == PropertyDelete)
+        return; /* ignore */
+
+    /* 4. Managed client property changes (title, hints, transient, etc.). */
+    if ((c = wintoclient(ev->window))) {
+        switch (ev->atom) {
+        default: break;
+        case XA_WM_TRANSIENT_FOR:
+            if (!c->isfloating && (XGetTransientForHint(dpy, c->win, &trans)) &&
+                (c->isfloating = (wintoclient(trans)) != NULL))
+                arrange(c->mon);
+            break;
+        case XA_WM_NORMAL_HINTS:
+            c->hintsvalid = 0;
+            break;
+        case XA_WM_HINTS:
+            updatewmhints(c);
+            drawbars();
+            break;
+        }
+        if (ev->atom == XA_WM_NAME || ev->atom == netatom[NetWMName]) {
+            updatetitle(c);
+            if (c == c->mon->sel)
+                drawbar(c->mon);
+        }
+        if (ev->atom == netatom[NetWMWindowType])
+            updatewindowtype(c);
+    }
 }
 
 void
@@ -1712,6 +1754,8 @@ setup(void)
 	netatom[NetWMWindowType] = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
 	netatom[NetWMWindowTypeDialog] = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DIALOG", False);
 	netatom[NetClientList] = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
+	netatom[NetWMWindowTypeDock] = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
+	netatom[NetWMStrutPartial] = XInternAtom(dpy, "_NET_WM_STRUT_PARTIAL", False);
 	/* init cursors */
 	cursor[CurNormal] = drw_cur_create(drw, XC_left_ptr);
 	cursor[CurResize] = drw_cur_create(drw, XC_sizing);
@@ -1982,18 +2026,58 @@ updatebars(void)
 }
 
 void
+updateextbar(Monitor *m)
+{
+    Window root_ret, parent_ret, *children = NULL;
+    unsigned int nchildren = 0, i;
+    unsigned char *p = NULL;
+    Atom type;
+    int di;
+    unsigned long nitems, dl;
+
+    m->extbartop = 0;
+    m->extbarbot = 0;
+
+    if (!XQueryTree(dpy, root, &root_ret, &parent_ret, &children, &nchildren))
+        return;
+
+    for (i = 0; i < nchildren; i++) {
+        p = NULL;
+        if (XGetWindowProperty(dpy, children[i], netatom[NetWMWindowType],
+                0L, 1L, False, XA_ATOM, &type, &di, &nitems, &dl, &p) != Success || !p)
+            continue;
+        int is_dock = (nitems > 0) && (*(Atom *)p == netatom[NetWMWindowTypeDock]);
+        XFree(p);
+        if (!is_dock)
+            continue;
+
+        unsigned char *strut = NULL;
+        if (XGetWindowProperty(dpy, children[i], netatom[NetWMStrutPartial],
+                0L, 12L, False, XA_CARDINAL, &type, &di, &nitems, &dl, &strut) == Success && strut) {
+            if (nitems >= 4) {
+                unsigned int *vals = (unsigned int *)strut;
+                if (vals[2] > 0) m->extbartop = vals[2];
+                if (vals[3] > 0) m->extbarbot = vals[3];
+            }
+            XFree(strut);
+        }
+    }
+    if (children) XFree(children);
+}
+void
 updatebarpos(Monitor *m)
 {
-	m->wy = m->my;
-	m->wh = m->mh;
-	if (m->showbar) {
-		m->wh -= bh;
-		m->by = m->topbar ? m->wy : m->wy + m->wh;
-		m->wy = m->topbar ? m->wy + bh : m->wy;
-	} else
-		m->by = -bh;
+    m->wy = m->my;
+    m->wh = m->mh;
+    if (m->showbar) {
+        m->wh -= bh;
+        m->by = m->topbar ? m->wy : m->wy + m->wh;
+        m->wy = m->topbar ? m->wy + bh : m->wy;
+    } else
+        m->by = -bh;
+    m->wy += m->extbartop;
+    m->wh -= m->extbartop + m->extbarbot;
 }
-
 void
 updateclientlist(void)
 {
